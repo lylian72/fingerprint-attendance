@@ -1,36 +1,45 @@
-This is a [Next.js](https://nextjs.org) project bootstrapped with [`create-next-app`](https://nextjs.org/docs/app/api-reference/cli/create-next-app).
+# PulseMark
 
-## Getting Started
+PulseMark is a local-first fingerprint attendance foundation. It manages people, device-independent fingerprint enrollment metadata, and attendance records today; Arduino and reader communication can be added later without coupling hardware code to the UI.
 
-First, run the development server:
+## Run locally
 
-```bash
+```powershell
+npm install
+Copy-Item .env.example .env
+npm run db:push
 npm run dev
-# or
-yarn dev
-# or
-pnpm dev
-# or
-bun dev
 ```
 
-Open [http://localhost:3000](http://localhost:3000) with your browser to see the result.
+Open http://localhost:3000. `npm run db:studio` opens the local SQLite database in Prisma Studio.
 
-You can start editing the page by modifying `app/page.tsx`. The page auto-updates as you edit the file.
+## Architecture
 
-This project uses [`next/font`](https://nextjs.org/docs/app/building-your-application/optimizing/fonts) to automatically optimize and load [Geist](https://vercel.com/font), a new font family for Vercel.
+- **Next.js App Router** provides pages and route handlers.
+- **Prisma + SQLite** provide a zero-service local database.
+- `src/lib/attendance.ts` is the service boundary for validated attendance operations.
+- `POST /api/attendance` accepts future reader events using a stable `idempotencyKey`; repeated deliveries safely upsert the same record.
+- Fingerprint enrollment stores only `deviceFingerprintId`, status, and timestamps. Raw fingerprint images and biometric templates are never persisted.
 
-## Learn More
+## Future Arduino integration
 
-To learn more about Next.js, take a look at the following resources:
+Add an adapter process or authenticated device endpoint that translates reader events into the existing `POST /api/attendance` contract:
 
-- [Next.js Documentation](https://nextjs.org/docs) - learn about Next.js features and API.
-- [Learn Next.js](https://nextjs.org/learn) - an interactive Next.js tutorial.
+```json
+{
+  "personId": "person-id",
+  "occurredAt": "2026-10-25T08:45:00.000Z",
+  "source": "FINGERPRINT_READER",
+  "status": "PRESENT",
+  "idempotencyKey": "reader-01:event-00042"
+}
+```
 
-You can check out [the Next.js GitHub repository](https://github.com/vercel/next.js) - your feedback and contributions are welcome!
+The adapter should resolve a reader slot/device fingerprint identifier to a person, authenticate requests, and retry safely with the same idempotency key. Keep serial-port and Arduino code outside the Next.js UI layer.
 
-## Deploy on Vercel
+## Checks
 
-The easiest way to deploy your Next.js app is to use the [Vercel Platform](https://vercel.com/new?utm_medium=default-template&filter=next.js&utm_source=create-next-app&utm_campaign=create-next-app-readme) from the creators of Next.js.
-
-Check out our [Next.js deployment documentation](https://nextjs.org/docs/app/building-your-application/deploying) for more details.
+```powershell
+npm run lint
+npm run build
+```

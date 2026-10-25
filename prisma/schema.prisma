@@ -1,0 +1,67 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "sqlite"
+  url      = env("DATABASE_URL")
+}
+
+enum EnrollmentStatus {
+  NOT_ENROLLED
+  ENROLLED
+  SUSPENDED
+}
+
+enum AttendanceStatus {
+  PRESENT
+  LATE
+  ABSENT
+  EXCUSED
+}
+
+enum AttendanceSource {
+  MANUAL
+  FINGERPRINT_READER
+  IMPORT
+}
+
+model Person {
+  id               String             @id @default(cuid())
+  identifier       String             @unique
+  name             String
+  email            String?
+  phone            String?
+  department       String?
+  active           Boolean            @default(true)
+  createdAt        DateTime           @default(now())
+  updatedAt        DateTime           @updatedAt
+  fingerprint      FingerprintEnrollment?
+  attendance       AttendanceRecord[]
+}
+
+model FingerprintEnrollment {
+  id                String           @id @default(cuid())
+  personId          String           @unique
+  deviceFingerprintId String         @unique
+  status            EnrollmentStatus @default(ENROLLED)
+  enrolledAt        DateTime         @default(now())
+  updatedAt         DateTime         @updatedAt
+  person            Person           @relation(fields: [personId], references: [id], onDelete: Cascade)
+}
+
+model AttendanceRecord {
+  id              String           @id @default(cuid())
+  personId        String
+  occurredAt      DateTime
+  dateKey         String
+  status          AttendanceStatus @default(PRESENT)
+  source          AttendanceSource @default(MANUAL)
+  notes           String?
+  idempotencyKey  String           @unique
+  createdAt       DateTime         @default(now())
+  person          Person           @relation(fields: [personId], references: [id], onDelete: Cascade)
+
+  @@index([dateKey])
+  @@index([personId, occurredAt])
+}
