@@ -1,15 +1,12 @@
 import { NextResponse } from "next/server";
 import { db } from "@/lib/db";
 import { enrollmentSchema } from "@/lib/attendance";
+import { saveEnrollment } from "@/lib/device-service";
 
 export async function POST(request: Request) {
   try {
     const body = enrollmentSchema.parse(await request.json());
-    const enrollment = await db.fingerprintEnrollment.upsert({
-      where: { personId: body.personId },
-      update: { deviceFingerprintId: body.deviceFingerprintId, status: "ENROLLED" },
-      create: body,
-    });
+    const enrollment = await saveEnrollment(body.personId, body.deviceFingerprintId);
     return NextResponse.json(enrollment);
   } catch (error) {
     return NextResponse.json({ error: error instanceof Error ? error.message : "Unable to save enrollment" }, { status: 400 });

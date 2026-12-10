@@ -13,7 +13,7 @@ export const personSchema = z.object({
 
 export const enrollmentSchema = z.object({
   personId: z.string().min(1),
-  deviceFingerprintId: z.string().trim().min(2, "Device fingerprint ID is required").max(120),
+  deviceFingerprintId: z.string().trim().min(1, "Device fingerprint ID is required").max(120),
 });
 
 export const attendanceEventSchema = z.object({
