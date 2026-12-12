@@ -1,6 +1,7 @@
 import { AttendanceSource, AttendanceStatus, EnrollmentStatus } from "@prisma/client";
 import { z } from "zod";
 import { db } from "@/lib/db";
+import { calculateDurationMinutes, fingerprintEventIdempotencyKey, nextFingerprintAttendanceStatus } from "@/lib/attendance-cycle";
 
 export const personSchema = z.object({
   name: z.string().trim().min(2, "Name must be at least 2 characters"),
@@ -25,6 +26,13 @@ export const attendanceEventSchema = z.object({
   idempotencyKey: z.string().trim().min(2).max(160),
 });
 
+export function localDateKey(date: Date) {
+  const year = date.getFullYear();
+  const month = String(date.getMonth() + 1).padStart(2, "0");
+  const day = String(date.getDate()).padStart(2, "0");
+  return `${year}-${month}-${day}`;
+}
+
 export async function recordAttendance(input: unknown) {
   const event = attendanceEventSchema.parse(input);
   const person = await db.person.findUnique({ where: { id: event.personId } });
@@ -35,14 +43,73 @@ export async function recordAttendance(input: unknown) {
     update: {},
     create: {
       ...event,
-      dateKey: event.occurredAt.toISOString().slice(0, 10),
+      dateKey: localDateKey(event.occurredAt),
     },
     include: { person: true },
   });
 }
 
+export async function recordFingerprintAttendance(personId: string, eventId: string, occurredAt = new Date()) {
+  const idempotencyKey = fingerprintEventIdempotencyKey(eventId);
+  const dateKey = localDateKey(occurredAt);
+
+  return db.$transaction(async (transaction) => {
+    const existing = await transaction.attendanceRecord.findUnique({
+      where: { idempotencyKey },
+      include: { person: true },
+    });
+    if (existing) {
+      return {
+        record: existing,
+        action: existing.status === AttendanceStatus.LEFT ? "left" as const : "entered" as const,
+        durationMinutes: existing.durationMinutes,
+        duplicate: true,
+      };
+    }
+
+    const person = await transaction.person.findUnique({ where: { id: personId } });
+    if (!person || !person.active) throw new Error("Person is not active or does not exist");
+
+    const previous = await transaction.attendanceRecord.findFirst({
+      where: {
+        personId,
+        dateKey,
+        source: AttendanceSource.FINGERPRINT_READER,
+        status: { in: [AttendanceStatus.PRESENT, AttendanceStatus.LEFT] },
+      },
+      orderBy: [{ occurredAt: "desc" }, { createdAt: "desc" }],
+    });
+    const nextStatus = nextFingerprintAttendanceStatus(
+      previous?.status === AttendanceStatus.PRESENT ? "PRESENT" : previous?.status === AttendanceStatus.LEFT ? "LEFT" : null,
+    );
+    const status = nextStatus === "LEFT" ? AttendanceStatus.LEFT : AttendanceStatus.PRESENT;
+    const durationMinutes = status === AttendanceStatus.LEFT && previous
+      ? calculateDurationMinutes(previous.occurredAt, occurredAt)
+      : null;
+    const record = await transaction.attendanceRecord.create({
+      data: {
+        personId,
+        occurredAt,
+        dateKey,
+        status,
+        source: AttendanceSource.FINGERPRINT_READER,
+        durationMinutes,
+        idempotencyKey,
+      },
+      include: { person: true },
+    });
+
+    return {
+      record,
+      action: status === AttendanceStatus.LEFT ? "left" as const : "entered" as const,
+      durationMinutes,
+      duplicate: false,
+    };
+  });
+}
+
 export async function getDashboardData() {
-  const today = new Date().toISOString().slice(0, 10);
+  const today = localDateKey(new Date());
   const [people, enrolled, todayRecords, recent] = await Promise.all([
     db.person.count({ where: { active: true } }),
     db.fingerprintEnrollment.count({ where: { status: EnrollmentStatus.ENROLLED, person: { active: true } } }),

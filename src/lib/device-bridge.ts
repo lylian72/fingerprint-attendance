@@ -6,9 +6,10 @@ import { encodeDeviceCommand, parseDeviceMessage, type EnrollmentResult, type In
 export type DeviceStatus = {
   connected: boolean;
   mode: "serial" | "simulator" | null;
+  operatingMode: "attendance" | "logic" | null;
   port: string | null;
   baudRate: number | null;
-  firmware: "pulsemark-v2" | "legacy" | null;
+  firmware: "pulsemark-v3" | "pulsemark-v2" | "legacy" | null;
 };
 
 export type DeviceUpdate =
@@ -16,7 +17,9 @@ export type DeviceUpdate =
   | { type: "prompt"; requestId: string; stage: string }
   | { type: "enrollment"; state: "started" | "saved" | "error"; message: string; slotId?: number }
   | { type: "scan"; message: string }
-  | { type: "attendance"; personName: string; occurredAt: string }
+  | { type: "console"; direction: "device" | "sent"; line: string }
+  | { type: "console_history"; lines: Array<{ direction: "device" | "sent"; line: string }> }
+  | { type: "attendance"; action: "entered" | "left"; personName: string; occurredAt: string; durationMinutes: number | null }
   | { type: "error"; message: string }
   | { type: "command"; command: OutboundDeviceMessage };
 
@@ -27,23 +30,44 @@ type PendingEnrollment = {
   timer: ReturnType<typeof setTimeout>;
 };
 
+type PendingModeChange = {
+  mode: "attendance" | "logic";
+  resolve: () => void;
+  reject: (error: Error) => void;
+  timer: ReturnType<typeof setTimeout>;
+};
+
 const ENROLLMENT_TIMEOUT_MS = 120_000;
 const MAX_LINE_BYTES = 8_192;
 const HANDSHAKE_TIMEOUT_MS = 3_000;
+const MODE_CHANGE_TIMEOUT_MS = 30_000;
 
 export class DeviceBridge extends EventEmitter {
   private port: SerialPort | null = null;
   private simulator = false;
   private receiveBuffer = "";
+  private messageQueue: Promise<void> = Promise.resolve();
   private pendingEnrollment: PendingEnrollment | null = null;
-  private currentStatus: DeviceStatus = { connected: false, mode: null, port: null, baudRate: null, firmware: null };
+  private pendingModeChange: PendingModeChange | null = null;
+  private currentStatus: DeviceStatus = { connected: false, mode: null, operatingMode: null, port: null, baudRate: null, firmware: null };
   private firmwareHandshake: { resolve: () => void; reject: (error: Error) => void; timer: ReturnType<typeof setTimeout> } | null = null;
 
   get status(): DeviceStatus {
     return this.currentStatus;
   }
 
+  get consoleHistory() {
+    const globalState = globalThis as typeof globalThis & {
+      pulseMarkDeviceConsoleHistory?: Array<{ direction: "device" | "sent"; line: string }>;
+    };
+    return globalState.pulseMarkDeviceConsoleHistory ??= [];
+  }
+
   publish(update: DeviceUpdate) {
+    if (update.type === "console") {
+      this.consoleHistory.push({ direction: update.direction, line: update.line });
+      if (this.consoleHistory.length > 250) this.consoleHistory.splice(0, this.consoleHistory.length - 250);
+    }
     this.emit("update", update);
   }
 
@@ -61,6 +85,7 @@ export class DeviceBridge extends EventEmitter {
     serial.on("data", (chunk: Buffer) => this.receiveBytes(chunk));
     serial.on("error", (error: Error) => {
       this.failPendingEnrollment(error);
+      this.failPendingModeChange(error);
       if (this.firmwareHandshake) {
         clearTimeout(this.firmwareHandshake.timer);
         this.firmwareHandshake.reject(error);
@@ -70,8 +95,9 @@ export class DeviceBridge extends EventEmitter {
     });
     serial.on("close", () => {
       this.port = null;
-      this.currentStatus = { connected: false, mode: null, port: null, baudRate: null, firmware: null };
+      this.currentStatus = { connected: false, mode: null, operatingMode: null, port: null, baudRate: null, firmware: null };
       this.failPendingEnrollment(new Error("The USB serial connection was closed."));
+      this.failPendingModeChange(new Error("The USB serial connection was closed."));
       if (this.firmwareHandshake) {
         clearTimeout(this.firmwareHandshake.timer);
         this.firmwareHandshake.reject(new Error("The USB serial connection closed during firmware handshake."));
@@ -84,11 +110,14 @@ export class DeviceBridge extends EventEmitter {
       serial.open((error) => {
         if (error) {
           this.port = null;
-          this.currentStatus = { connected: false, mode: null, port: null, baudRate: null, firmware: null };
-          reject(new Error(`Unable to open ${portName}. Check the port and baud rate.`));
+          this.currentStatus = { connected: false, mode: null, operatingMode: null, port: null, baudRate: null, firmware: null };
+          const message = /access denied|permission denied|resource busy|in use|already open/i.test(error.message)
+            ? `${portName} is unavailable. Close Arduino Serial Monitor or any other app using this port, then reconnect.`
+            : `Unable to open ${portName}. Check the port and baud rate.`;
+          reject(new Error(message));
           return;
         }
-        this.currentStatus = { connected: true, mode: "serial", port: portName.toUpperCase(), baudRate, firmware: null };
+        this.currentStatus = { connected: true, mode: "serial", operatingMode: null, port: portName.toUpperCase(), baudRate, firmware: null };
         this.publish({ type: "status", status: this.status });
         resolve();
       });
@@ -124,23 +153,24 @@ export class DeviceBridge extends EventEmitter {
   connectSimulator() {
     if (this.currentStatus.connected) throw new Error("Disconnect the current device before selecting another port.");
     this.simulator = true;
-    this.currentStatus = { connected: true, mode: "simulator", port: "SIMULATOR", baudRate: null, firmware: "pulsemark-v2" };
+    this.currentStatus = { connected: true, mode: "simulator", operatingMode: "attendance", port: "SIMULATOR", baudRate: null, firmware: "pulsemark-v3" };
     this.publish({ type: "status", status: this.status });
     return this.status;
   }
 
   async disconnect() {
     this.failPendingEnrollment(new Error("The USB serial connection was closed."));
+    this.failPendingModeChange(new Error("The USB serial connection was closed."));
     const port = this.port;
     this.simulator = false;
     if (!port) {
-      this.currentStatus = { connected: false, mode: null, port: null, baudRate: null, firmware: null };
+      this.currentStatus = { connected: false, mode: null, operatingMode: null, port: null, baudRate: null, firmware: null };
       this.publish({ type: "status", status: this.status });
       return;
     }
     if (!port.isOpen) {
       this.port = null;
-      this.currentStatus = { connected: false, mode: null, port: null, baudRate: null, firmware: null };
+      this.currentStatus = { connected: false, mode: null, operatingMode: null, port: null, baudRate: null, firmware: null };
       this.publish({ type: "status", status: this.status });
       return;
     }
@@ -151,8 +181,16 @@ export class DeviceBridge extends EventEmitter {
 
   async send(message: OutboundDeviceMessage) {
     if (!this.currentStatus.connected) throw new Error("Connect the ESP32 before sending a command.");
+    if (message.type === "logic_command" && this.currentStatus.operatingMode !== "logic") {
+      throw new Error("Switch the device to Logic Design mode before sending a Logic Design command.");
+    }
     if (this.simulator) {
-      this.publish({ type: "command", command: message });
+      if (message.type === "logic_command") {
+        const line = encodeDeviceCommand(message, this.currentStatus.firmware);
+        if (line) this.publish({ type: "console", direction: "sent", line: `> ${line.trim()}` });
+      } else {
+        this.publish({ type: "command", command: message });
+      }
       return;
     }
     const port = this.port;
@@ -162,6 +200,40 @@ export class DeviceBridge extends EventEmitter {
     await new Promise<void>((resolve, reject) => {
       port.write(line, (error) => error ? reject(error) : port.drain((drainError) => drainError ? reject(drainError) : resolve()));
     });
+    if (message.type === "logic_command") {
+      this.publish({ type: "console", direction: "sent", line: `> ${line.trim()}` });
+    }
+  }
+
+  async setOperatingMode(mode: "attendance" | "logic") {
+    if (!this.currentStatus.connected) throw new Error("Connect the ESP32 before changing its mode.");
+    if (this.currentStatus.firmware !== "pulsemark-v3") throw new Error("Mode switching requires the combined PulseMark firmware.");
+    if (this.pendingEnrollment) throw new Error("Finish fingerprint enrollment before switching device modes.");
+    if (this.currentStatus.operatingMode === mode) return this.status;
+    if (this.pendingModeChange) throw new Error("A device mode change is already in progress.");
+
+    if (this.simulator) {
+      this.currentStatus = { ...this.currentStatus, operatingMode: mode };
+      this.publish({ type: "status", status: this.status });
+      return this.status;
+    }
+
+    const confirmation = new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pendingModeChange = null;
+        reject(new Error("The ESP32 did not confirm the requested mode. Wait for the current device operation to finish and try again."));
+      }, MODE_CHANGE_TIMEOUT_MS);
+      this.pendingModeChange = { mode, resolve, reject, timer };
+    });
+
+    try {
+      await this.send({ type: "set_mode", mode });
+      await confirmation;
+      return this.status;
+    } catch (error) {
+      this.failPendingModeChange(error instanceof Error ? error : new Error("Unable to change device mode."));
+      throw error;
+    }
   }
 
   async requestEnrollment() {
@@ -204,16 +276,26 @@ export class DeviceBridge extends EventEmitter {
       const line = this.receiveBuffer.slice(0, newline).trim();
       this.receiveBuffer = this.receiveBuffer.slice(newline + 1);
       if (line) {
+        if (this.currentStatus.firmware === "pulsemark-v3" &&
+            (this.currentStatus.operatingMode === "logic" || this.pendingModeChange?.mode === "logic")) {
+          this.publish({ type: "console", direction: "device", line });
+        }
         try {
-          void this.handleMessage(parseDeviceMessage(line)).catch(() => {
-            this.publish({ type: "error", message: "Unable to process a device message." });
-          });
+          this.enqueueMessage(parseDeviceMessage(line));
         } catch {
-          this.publish({ type: "error", message: "Received an invalid device message. Check the serial protocol." });
+          if (this.currentStatus.firmware !== "pulsemark-v3" && this.currentStatus.operatingMode !== "logic") {
+            this.publish({ type: "error", message: "Received an invalid device message. Check the serial protocol." });
+          }
         }
       }
       newline = this.receiveBuffer.indexOf("\n");
     }
+  }
+
+  private enqueueMessage(message: InboundDeviceMessage) {
+    this.messageQueue = this.messageQueue.then(() => this.handleMessage(message)).catch(() => {
+      this.publish({ type: "error", message: "Unable to process a device message." });
+    });
   }
 
   private async handleMessage(message: InboundDeviceMessage) {
@@ -240,12 +322,21 @@ export class DeviceBridge extends EventEmitter {
       return;
     }
     if (message.type === "device_status") {
-      this.currentStatus = { ...this.currentStatus, firmware: message.firmware ?? "legacy" };
+      this.currentStatus = {
+        ...this.currentStatus,
+        firmware: message.firmware ?? "legacy",
+        operatingMode: message.operatingMode ?? this.currentStatus.operatingMode,
+      };
       if (this.firmwareHandshake) {
         clearTimeout(this.firmwareHandshake.timer);
         this.firmwareHandshake.resolve();
       }
       this.firmwareHandshake = null;
+      if (this.pendingModeChange && message.operatingMode === this.pendingModeChange.mode) {
+        clearTimeout(this.pendingModeChange.timer);
+        this.pendingModeChange.resolve();
+        this.pendingModeChange = null;
+      }
       this.publish({ type: "status", status: this.status });
       this.publish({ type: "scan", message: message.message });
       return;
@@ -258,6 +349,13 @@ export class DeviceBridge extends EventEmitter {
     clearTimeout(this.pendingEnrollment.timer);
     this.pendingEnrollment.reject(error);
     this.pendingEnrollment = null;
+  }
+
+  private failPendingModeChange(error: Error) {
+    if (!this.pendingModeChange) return;
+    clearTimeout(this.pendingModeChange.timer);
+    this.pendingModeChange.reject(error);
+    this.pendingModeChange = null;
   }
 }
 

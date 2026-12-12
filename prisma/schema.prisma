@@ -15,6 +15,7 @@ enum EnrollmentStatus {
 
 enum AttendanceStatus {
   PRESENT
+  LEFT
   LATE
   ABSENT
   EXCUSED
@@ -58,6 +59,7 @@ model AttendanceRecord {
   status          AttendanceStatus @default(PRESENT)
   source          AttendanceSource @default(MANUAL)
   notes           String?
+  durationMinutes Int?
   idempotencyKey  String           @unique
   createdAt       DateTime         @default(now())
   person          Person           @relation(fields: [personId], references: [id], onDelete: Cascade)

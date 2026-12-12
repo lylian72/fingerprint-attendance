@@ -15,6 +15,7 @@ export async function GET(request: Request) {
       listener = send;
       deviceBridge.on("update", listener);
       send({ type: "status", status: deviceBridge.status });
+      send({ type: "console_history", lines: deviceBridge.consoleHistory });
       heartbeat = setInterval(() => controller.enqueue(encoder.encode(": keep-alive\n\n")), 15_000);
       request.signal.addEventListener("abort", () => {
         if (heartbeat) clearInterval(heartbeat);

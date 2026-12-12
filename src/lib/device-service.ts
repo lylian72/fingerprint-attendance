@@ -1,6 +1,7 @@
-import { AttendanceSource, AttendanceStatus, EnrollmentStatus } from "@prisma/client";
+import { EnrollmentStatus } from "@prisma/client";
 import { db } from "@/lib/db";
-import { attendanceEventSchema, recordAttendance } from "@/lib/attendance";
+import { recordFingerprintAttendance } from "@/lib/attendance";
+import { formatDurationMinutes } from "@/lib/attendance-cycle";
 import { deviceBridge, type DeviceUpdate } from "@/lib/device-bridge";
 import { parseDeviceMessage, type InboundDeviceMessage } from "@/lib/device-protocol";
 
@@ -18,13 +19,6 @@ function emit(update: DeviceUpdate) {
   deviceBridge.publish(update);
 }
 
-function localDateKey(date: Date) {
-  const year = date.getFullYear();
-  const month = String(date.getMonth() + 1).padStart(2, "0");
-  const day = String(date.getDate()).padStart(2, "0");
-  return `${year}-${month}-${day}`;
-}
-
 async function bindFingerprintSlot(personId: string, slotId: number) {
   const deviceFingerprintId = String(slotId);
   return db.$transaction(async (transaction) => {
@@ -36,7 +30,10 @@ async function bindFingerprintSlot(personId: string, slotId: number) {
     if (slotOwner && slotOwner.personId !== personId) throw new Error(`Fingerprint slot ${deviceFingerprintId} is already assigned to another person.`);
     if (person.fingerprint) {
       if (person.fingerprint.deviceFingerprintId === deviceFingerprintId) return person.fingerprint;
-      throw new Error(`This person already has fingerprint slot ${person.fingerprint.deviceFingerprintId}. Remove that enrollment before assigning another slot.`);
+      return transaction.fingerprintEnrollment.update({
+        where: { personId },
+        data: { deviceFingerprintId, status: EnrollmentStatus.ENROLLED },
+      });
     }
     return transaction.fingerprintEnrollment.create({
       data: { personId, deviceFingerprintId, status: EnrollmentStatus.ENROLLED },
@@ -80,26 +77,26 @@ async function processScan(eventId: string, slotId: number | null) {
       return false;
     }
 
-    const occurredAt = new Date();
-    const idempotencyKey = `esp32:${enrollment.personId}:${localDateKey(occurredAt)}`;
-    const priorAttendance = await db.attendanceRecord.findUnique({ where: { idempotencyKey } });
-    const record = await recordAttendance(attendanceEventSchema.parse({
-      personId: enrollment.personId,
-      occurredAt,
-      source: AttendanceSource.FINGERPRINT_READER,
-      status: AttendanceStatus.PRESENT,
-      idempotencyKey,
-    }));
-    if (!priorAttendance) {
-      emit({ type: "attendance", personName: record.person.name, occurredAt: record.occurredAt.toISOString() });
+    const result = await recordFingerprintAttendance(enrollment.personId, eventId);
+    const record = result.record;
+    if (!result.duplicate) {
+      emit({
+        type: "attendance",
+        action: result.action,
+        personName: record.person.name,
+        occurredAt: record.occurredAt.toISOString(),
+        durationMinutes: result.durationMinutes,
+      });
     }
     await deviceBridge.send({ type: "access", eventId, granted: true, message: "Access granted" });
     const time = new Intl.DateTimeFormat("en", { timeStyle: "short" }).format(record.occurredAt);
     emit({
       type: "scan",
-      message: priorAttendance
-        ? `${record.person.name} is already checked in today at ${time}. No duplicate attendance was created.`
-        : `${record.person.name} entered at ${time}.`,
+      message: result.duplicate
+        ? `${record.person.name}'s scan was already processed; no duplicate attendance was created.`
+        : result.action === "left"
+          ? `${record.person.name} left at ${time} after ${formatDurationMinutes(result.durationMinutes ?? 0)}.`
+          : `${record.person.name} entered at ${time}.`,
     });
     return true;
   })();
@@ -126,6 +123,7 @@ async function handleMessage(message: InboundDeviceMessage) {
     return;
   }
   if (message.type !== "scan") return;
+  if (deviceBridge.status.operatingMode === "logic") return;
   await processScan(message.eventId, message.slotId);
 }
 
@@ -146,6 +144,9 @@ export function ensureDeviceService() {
 
 export async function enrollPerson(personId: string) {
   ensureDeviceService();
+  if (deviceBridge.status.operatingMode === "logic") {
+    throw new Error("Switch the device to Attendance mode before enrolling a fingerprint.");
+  }
   const person = await db.person.findUnique({ where: { id: personId }, include: { fingerprint: true } });
   if (!person) throw new Error("The selected person does not exist.");
   if (!person.active) throw new Error("Activate this person before enrolling a fingerprint.");
